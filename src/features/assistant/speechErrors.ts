@@ -1,3 +1,5 @@
+import { speechVoiceUnavailableMessage } from './speechLanguage.ts'
+
 export function speechErrorMessage(error: string) {
   const messages: Record<string, string> = {
     'not-allowed': 'Microphone access was blocked. Allow microphone access in your browser, or use the text box.',
@@ -12,3 +14,5 @@ export function speechErrorMessage(error: string) {
 export function speechOutputAvailable(synthesis: { speak?: unknown } | null | undefined, utteranceConstructor: unknown) {
   return typeof synthesis?.speak === 'function' && typeof utteranceConstructor === 'function'
 }
+
+export { speechVoiceUnavailableMessage }

@@ -3,8 +3,10 @@ import test from 'node:test'
 import { applyCommandAction, processCommand } from '../src/features/assistant/commandEngine.ts'
 import { householdKwh, INITIAL_HOUSEHOLD } from '../src/features/household/model.ts'
 import { deserializeHousehold, serializeHousehold } from '../src/features/household/useHousehold.ts'
-import { speechErrorMessage, speechOutputAvailable } from '../src/features/assistant/speechErrors.ts'
+import { speechErrorMessage, speechOutputAvailable, speechVoiceUnavailableMessage } from '../src/features/assistant/speechErrors.ts'
+import { findSpeechVoice, resolveSpeechLocale } from '../src/features/assistant/speechLanguage.ts'
 import { estimateAcPlan } from '../src/features/assistant/acPlanner.ts'
+import { detectEnergyCoachTopic, isEnergyCoachQuestion, ruleBasedEnergyCoach, shouldRouteToEnergyCoach } from '../src/features/coach/energyCoach.ts'
 
 const household = structuredClone(INITIAL_HOUSEHOLD)
 
@@ -103,6 +105,34 @@ test('spoken replies are only reported as available when both browser APIs exist
   assert.equal(speechOutputAvailable({ speak() {} }, function Utterance() {}), true)
 })
 
+test('selected speech locales stay in sync and voice matching never falls back to English', () => {
+  assert.equal(resolveSpeechLocale('en-IN'), 'en-IN')
+  assert.equal(resolveSpeechLocale('hi-IN'), 'hi-IN')
+  assert.equal(resolveSpeechLocale('kn-IN'), 'kn-IN')
+  assert.equal(resolveSpeechLocale('unsupported'), 'en-IN')
+
+  const voices = [
+    { name: 'English', lang: 'en-IN' },
+    { name: 'Hindi', lang: 'hi-IN' },
+    { name: 'Kannada', lang: 'kn-IN' },
+  ]
+  assert.equal(findSpeechVoice(voices, 'en-IN')?.name, 'English')
+  assert.equal(findSpeechVoice(voices, 'hi-IN')?.name, 'Hindi')
+  assert.equal(findSpeechVoice(voices, 'kn-IN')?.name, 'Kannada')
+  assert.equal(findSpeechVoice([voices[0]], 'hi-IN'), null)
+  assert.equal(findSpeechVoice([voices[0]], 'kn-IN'), null)
+  assert.equal(findSpeechVoice([{ name: 'Hindi (generic)', lang: 'hi' }], 'hi-IN')?.name, 'Hindi (generic)')
+  assert.match(speechVoiceUnavailableMessage('kn-IN'), /Kannada.*selected language is unchanged.*shown as text/)
+})
+
+test('English bill and AC usage commands reply in the selected supported language', () => {
+  assert.match(processCommand('How much is my bill?', household, {}, 'en-IN').response, /Your estimated electricity bill/)
+  assert.match(processCommand('How much is my bill?', household, {}, 'hi-IN').response, /अनुमानित बिजली बिल/)
+  assert.match(processCommand('How much is my bill?', household, {}, 'kn-IN').response, /ಅಂದಾಜು ವಿದ್ಯುತ್ ಬಿಲ್/)
+  assert.match(processCommand('I used my AC for 3 hours.', household, {}, 'hi-IN').response, /घंटे दर्ज किए/)
+  assert.match(processCommand('I used my AC for 3 hours.', household, {}, 'kn-IN').response, /ಗಂಟೆಗಳ ಬಳಕೆಯನ್ನು ದಾಖಲಿಸಿದೆ/)
+})
+
 test('Hindi voice phrases return Hindi replies and the same household actions', () => {
   assert.match(processCommand('इस महीने मैंने कितनी बिजली इस्तेमाल की?', household).response, /अनुमानित खपत/)
   assert.match(processCommand('मेरा बिल कितना है?', household).response, /अनुमानित बिजली बिल/)
@@ -167,4 +197,78 @@ test('AC planner computes estimates from the tracked rating and budget', () => {
   assert.equal(plan?.estimatedBill, householdKwh(household.appliances) * 8.4 + 25.200000000000003)
   assert.equal(estimateAcPlan([], 3000, 2), null)
   assert.equal(estimateAcPlan(household.appliances, 3000, 900)?.extraHours, 300)
+})
+
+test('Energy Coach analyses the current appliance, budget, and shared AC-plan data', () => {
+  const context = { appliances: structuredClone(INITIAL_HOUSEHOLD.appliances), monthlyBudget: 3000, extraAcHoursThisMonth: 5 }
+  const snapshot = ruleBasedEnergyCoach.analyze(context)
+  assert.equal(snapshot.estimatedKwh, 314.7)
+  assert.equal(snapshot.estimatedBill, 314.7 * 8.4)
+  assert.equal(snapshot.rankedAppliances[0]?.appliance.name, 'Living room AC')
+  assert.equal(snapshot.acPlan?.extraHours, 5)
+  assert.equal(snapshot.acPlan?.extraKwh, 7.5)
+  assert.ok(snapshot.insights.length <= 3)
+  assert.ok(snapshot.insights.some((insight) => insight.id === 'top-appliance' && /one fewer hour per day/.test(insight.recommendation)))
+  assert.ok(snapshot.insights.some((insight) => insight.id === 'ac-plan' && /what-if estimate/.test(insight.reasoning)))
+
+  const budgetSnapshot = ruleBasedEnergyCoach.analyze({ ...context, monthlyBudget: 2000 })
+  assert.ok(budgetSnapshot.insights.some((insight) => insight.id === 'budget' && /over the current budget/.test(insight.title)))
+})
+
+test('Energy Coach answers supported questions with reasons from live estimates', () => {
+  const context = { appliances: structuredClone(INITIAL_HOUSEHOLD.appliances), monthlyBudget: 3000, extraAcHoursThisMonth: 5 }
+  const mostUsed = ruleBasedEnergyCoach.answer('Which appliance is consuming the most?', context)
+  assert.match(mostUsed.answer, /Living room AC.*180 kWh.*57%/)
+  assert.match(mostUsed.reasoning, /1,500 W.*4 hours per day/)
+
+  const budget = ruleBasedEnergyCoach.answer('How can I stay within my budget?', { ...context, monthlyBudget: 2000 })
+  assert.match(budget.answer, /₹643 above.*Living room AC/)
+  assert.match(budget.reasoning, /₹2,643/)
+
+  const ac = ruleBasedEnergyCoach.answer('What should I change about my AC usage?', context)
+  assert.match(ac.answer, /5 extra hours.*7.5 kWh.*₹63/)
+  assert.match(ac.reasoning, /what-if scenario/)
+
+  const summary = ruleBasedEnergyCoach.answer('Give me a summary of my electricity usage.', context)
+  assert.match(summary.answer, /314\.7 kWh\/month.*₹2,643/)
+})
+
+test('Energy Coach clearly reports when tracked appliance data is insufficient', () => {
+  const context = { appliances: [], monthlyBudget: 3000, extraAcHoursThisMonth: 5 }
+  const overview = ruleBasedEnergyCoach.analyze(context)
+  assert.deepEqual(overview.insights.map((insight) => insight.id), ['missing-data'])
+  assert.match(ruleBasedEnergyCoach.answer('How can I reduce my electricity bill?', context).answer, /need tracked appliance wattage and runtime/i)
+  assert.match(ruleBasedEnergyCoach.answer('What should I change about my AC usage?', context).answer, /no AC is currently tracked/i)
+})
+
+test('Energy Coach avoids describing unknown questions as data-backed answers', () => {
+  const answer = ruleBasedEnergyCoach.answer('Will my utility bill be exactly this amount?', { appliances: household.appliances, monthlyBudget: 3000, extraAcHoursThisMonth: 5 })
+  assert.match(answer.answer, /cannot know the exact provider bill.*₹2,643/)
+  assert.match(answer.reasoning, /not connected to your electricity meter or provider/)
+})
+
+test('Energy Coach recognizes supported questions in English, Hindi, and Kannada', () => {
+  assert.equal(detectEnergyCoachTopic('How can I reduce my electricity bill?'), 'reduce')
+  assert.equal(detectEnergyCoachTopic('Which appliance uses the most?'), 'largest')
+  assert.equal(detectEnergyCoachTopic('बजट में कैसे रहें?'), 'budget')
+  assert.equal(detectEnergyCoachTopic('ನನ್ನ AC ಬಳಕೆಯ ಬಗ್ಗೆ ಏನು ಬದಲಾಯಿಸಲಿ?'), 'ac')
+  assert.equal(isEnergyCoachQuestion('मेरा बिजली बिल कितना है?'), true)
+  assert.equal(isEnergyCoachQuestion('Show my usage'), false)
+  assert.equal(isEnergyCoachQuestion('Set my budget to 2000 rupees'), true)
+  assert.equal(shouldRouteToEnergyCoach('How can I reduce my electricity bill?', false), true)
+  assert.equal(shouldRouteToEnergyCoach('Show my usage', true), false)
+  assert.equal(shouldRouteToEnergyCoach('Set my budget to 2000 rupees', true), false)
+})
+
+test('Energy Coach speaks and displays localized Hindi and Kannada answers from live household data', () => {
+  const context = { appliances: structuredClone(INITIAL_HOUSEHOLD.appliances), monthlyBudget: 2000, extraAcHoursThisMonth: 5 }
+  const hindi = ruleBasedEnergyCoach.answer('बजट में कैसे रहें?', context, 'hi-IN')
+  assert.match(hindi.title, /बजट की स्थिति/)
+  assert.match(hindi.answer, /₹643.*अधिक/)
+  assert.match(hindi.reasoning, /मौजूदा अनुमान/)
+
+  const kannada = ruleBasedEnergyCoach.answer('ನನ್ನ AC ಬಳಕೆಯ ಬಗ್ಗೆ ಏನು ಬದಲಾಯಿಸಲಿ?', context, 'kn-IN')
+  assert.match(kannada.title, /AC ಯೋಜನೆ/)
+  assert.match(kannada.answer, /5 ಹೆಚ್ಚುವರಿ ಗಂಟೆಗಳಿವೆ.*7\.5 kWh.*₹63/)
+  assert.match(kannada.reasoning, /what-if ಅಂದಾಜು/)
 })

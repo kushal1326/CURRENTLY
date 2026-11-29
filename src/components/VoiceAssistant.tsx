@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { speechErrorMessage, speechOutputAvailable } from '../features/assistant/speechErrors'
+import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from 'react'
+import { speechErrorMessage, speechOutputAvailable, speechVoiceUnavailableMessage } from '../features/assistant/speechErrors'
+import { findSpeechVoice, resolveSpeechLocale } from '../features/assistant/speechLanguage'
 import { APPLIANCE_PRESETS, TARIFF_PER_KWH, formatNumber, formatRupees, type ApplianceKind, type Appliance } from '../features/household/model'
 import { estimateAcPlan } from '../features/assistant/acPlanner'
 import { Icon } from './Icon'
@@ -21,39 +22,119 @@ type SpeechRecognitionLike = {
   stop: () => void
 }
 type SpeechWindow = Window & { SpeechRecognition?: new () => SpeechRecognitionLike; webkitSpeechRecognition?: new () => SpeechRecognitionLike }
+type PendingSpeech = { text: string; locale: ReturnType<typeof resolveSpeechLocale> }
 
 const prompts = ['How much is my bill?', 'Budget left?', 'Show my usage']
 
-export function VoiceAssistant({ onCommand, language, onLanguageChange, speakResponses, onToggleSpeak, appliances, budget, onAddAppliance }: { onCommand: (command: string) => string; language: string; onLanguageChange: (language: string) => void; speakResponses: boolean; onToggleSpeak: () => void; appliances: Appliance[]; budget: number; onAddAppliance: (appliance: Omit<Appliance, 'id' | 'trackedKwh'>) => void }) {
+export function VoiceAssistant({ onCommand, externalCommand, language, onLanguageChange, speakResponses, onToggleSpeak, appliances, budget, plannedHours, onPlannedHoursChange, onAddAppliance }: { onCommand: (command: string) => string; externalCommand: { id: number; question: string } | null; language: string; onLanguageChange: (language: string) => void; speakResponses: boolean; onToggleSpeak: () => void; appliances: Appliance[]; budget: number; plannedHours: number; onPlannedHoursChange: (hours: number) => void; onAddAppliance: (appliance: Omit<Appliance, 'id' | 'trackedKwh'>) => void }) {
   const [status, setStatus] = useState<AssistantStatus>('idle')
   const [recognized, setRecognized] = useState('')
   const [interim, setInterim] = useState('')
-  const [requestSource, setRequestSource] = useState<'voice' | 'text' | 'prompt'>('text')
+  const [requestSource, setRequestSource] = useState<'voice' | 'text' | 'prompt' | 'coach'>('text')
   const [reply, setReply] = useState('Try asking about your usage, bill, budget, or appliances.')
   const [text, setText] = useState('')
   const [error, setError] = useState('')
   const [setup, setSetup] = useState<Setup | null>(null)
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null)
-  const [plannedHours, setPlannedHours] = useState(5)
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
   const speechUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null)
   const cancelledByUserRef = useRef(false)
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const voiceLoadTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingSpeechRef = useRef<PendingSpeech | null>(null)
+  const lastExternalCommandId = useRef<number | null>(null)
   const SpeechCtor = (window as SpeechWindow).SpeechRecognition ?? (window as SpeechWindow).webkitSpeechRecognition
   const supported = Boolean(SpeechCtor)
   const speechOutputSupported = speechOutputAvailable(
     (window as Window & { speechSynthesis?: SpeechSynthesis }).speechSynthesis,
     (window as Window & { SpeechSynthesisUtterance?: typeof SpeechSynthesisUtterance }).SpeechSynthesisUtterance,
   )
+  const [speechVoices, setSpeechVoices] = useState<SpeechSynthesisVoice[]>(() => speechOutputSupported ? window.speechSynthesis.getVoices() : [])
   const plan = estimateAcPlan(appliances, budget, plannedHours)
+
+  function speakWithVoice(answer: string, locale: PendingSpeech['locale'], voice: SpeechSynthesisVoice) {
+    const synthesis = window.speechSynthesis
+    if (timeoutRef.current) clearTimeout(timeoutRef.current)
+    try {
+      synthesis.cancel()
+      const utterance = new SpeechSynthesisUtterance(answer)
+      speechUtteranceRef.current = utterance
+      utterance.lang = locale
+      utterance.voice = voice
+      utterance.rate = 1.02
+      utterance.onstart = () => setStatus('responding')
+      utterance.onend = () => {
+        if (timeoutRef.current) clearTimeout(timeoutRef.current)
+        if (speechUtteranceRef.current === utterance) setStatus((current) => current === 'responding' ? 'idle' : current)
+      }
+      utterance.onerror = () => {
+        if (speechUtteranceRef.current === utterance) {
+          if (timeoutRef.current) clearTimeout(timeoutRef.current)
+          setError(`The ${locale} voice could not speak this reply. The text response is still available.`)
+          setStatus('error')
+        }
+      }
+      synthesis.speak(utterance)
+      setStatus('responding')
+      timeoutRef.current = setTimeout(() => setStatus((current) => current === 'responding' ? 'idle' : current), 12000)
+    } catch {
+      setError('Text-to-speech could not start. The reply is shown above.')
+      setStatus('error')
+    }
+  }
+
+  function reportVoiceUnavailable(locale: PendingSpeech['locale']) {
+    pendingSpeechRef.current = null
+    if (voiceLoadTimeoutRef.current) clearTimeout(voiceLoadTimeoutRef.current)
+    setError(speechVoiceUnavailableMessage(locale))
+    setStatus('error')
+  }
+
+  useEffect(() => {
+    if (!speechOutputSupported) return
+    const synthesis = window.speechSynthesis
+    const refreshVoices = () => setSpeechVoices(synthesis.getVoices())
+    refreshVoices()
+    synthesis.addEventListener('voiceschanged', refreshVoices)
+    return () => synthesis.removeEventListener('voiceschanged', refreshVoices)
+  }, [speechOutputSupported])
+
+  useEffect(() => {
+    // Settings-page language changes also stop work using the previous locale.
+    cancelledByUserRef.current = true
+    recognitionRef.current?.stop()
+    recognitionRef.current = null
+    pendingSpeechRef.current = null
+    if (voiceLoadTimeoutRef.current) clearTimeout(voiceLoadTimeoutRef.current)
+    if (speechOutputSupported) {
+      if (speechUtteranceRef.current) {
+        speechUtteranceRef.current.onend = null
+        speechUtteranceRef.current.onerror = null
+        speechUtteranceRef.current = null
+      }
+      window.speechSynthesis.cancel()
+    }
+  }, [language, speechOutputSupported])
+
+  useEffect(() => {
+    const pending = pendingSpeechRef.current
+    if (!pending || speechVoices.length === 0) return
+    const voice = findSpeechVoice(speechVoices, pending.locale)
+    if (voice) {
+      pendingSpeechRef.current = null
+      if (voiceLoadTimeoutRef.current) clearTimeout(voiceLoadTimeoutRef.current)
+      speakWithVoice(pending.text, pending.locale, voice)
+    } else reportVoiceUnavailable(pending.locale)
+  }, [speechVoices])
 
   useEffect(() => () => {
     recognitionRef.current?.stop()
     if ('speechSynthesis' in window) window.speechSynthesis.cancel()
     if (timeoutRef.current) clearTimeout(timeoutRef.current)
+    if (voiceLoadTimeoutRef.current) clearTimeout(voiceLoadTimeoutRef.current)
   }, [])
 
-  function runCommand(command: string, source: 'voice' | 'text' | 'prompt' = 'text') {
+  function runCommand(command: string, source: 'voice' | 'text' | 'prompt' | 'coach' = 'text') {
     const trimmed = command.trim()
     if (!trimmed) return
     setRecognized(trimmed)
@@ -61,44 +142,43 @@ export function VoiceAssistant({ onCommand, language, onLanguageChange, speakRes
     setRequestSource(source)
     setError('')
     setStatus('processing')
-    const answer = interact(trimmed)
+    const answer = source === 'coach' ? onCommand(trimmed) : interact(trimmed)
     setReply(answer)
-    let speechStarted = false
     if (speakResponses && speechOutputSupported) {
-      try {
-        if (speechUtteranceRef.current) {
-          speechUtteranceRef.current.onend = null
-          speechUtteranceRef.current.onerror = null
-        }
-        window.speechSynthesis.cancel()
-        const utterance = new SpeechSynthesisUtterance(answer)
-        speechUtteranceRef.current = utterance
-        utterance.lang = /[\u0900-\u097f]/.test(answer) ? 'hi-IN' : /[\u0c80-\u0cff]/.test(answer) ? 'kn-IN' : language
-        utterance.rate = 1.02
-        utterance.onend = () => {
-          if (timeoutRef.current) clearTimeout(timeoutRef.current)
-          if (speechUtteranceRef.current === utterance) setStatus((current) => current === 'responding' ? 'idle' : current)
-        }
-        utterance.onerror = () => {
-          if (speechUtteranceRef.current === utterance) {
-            if (timeoutRef.current) clearTimeout(timeoutRef.current)
-            setError('The reply is shown above, but this browser could not speak it.')
-            setStatus('error')
-          }
-        }
-        window.speechSynthesis.speak(utterance)
-        speechStarted = true
-      } catch {
-        setError('The reply is shown above, but text-to-speech could not start.')
-        setStatus('error')
-      }
+      const locale = resolveSpeechLocale(language)
+      pendingSpeechRef.current = null
+      if (voiceLoadTimeoutRef.current) clearTimeout(voiceLoadTimeoutRef.current)
+      const voices = window.speechSynthesis.getVoices()
+      const voice = findSpeechVoice(voices, locale)
+      if (voice) speakWithVoice(answer, locale, voice)
+      else if (voices.length === 0) {
+        pendingSpeechRef.current = { text: answer, locale }
+        setStatus('responding')
+        voiceLoadTimeoutRef.current = setTimeout(() => {
+          const pending = pendingSpeechRef.current
+          if (!pending) return
+          const loadedVoices = window.speechSynthesis.getVoices()
+          const loadedVoice = findSpeechVoice(loadedVoices, pending.locale)
+          if (loadedVoice) {
+            pendingSpeechRef.current = null
+            speakWithVoice(pending.text, pending.locale, loadedVoice)
+          } else reportVoiceUnavailable(pending.locale)
+        }, 2000)
+      } else reportVoiceUnavailable(locale)
     } else if (speakResponses) {
       setError('Text-to-speech is not supported in this browser. The reply is shown above.')
       setStatus('error')
     }
     if (timeoutRef.current) clearTimeout(timeoutRef.current)
-    timeoutRef.current = setTimeout(() => setStatus((current) => current === 'responding' ? 'idle' : current), speechStarted ? 12000 : 2600)
   }
+
+  const runExternalCommand = useEffectEvent((question: string) => runCommand(question, 'coach'))
+
+  useEffect(() => {
+    if (!externalCommand || lastExternalCommandId.current === externalCommand.id) return
+    lastExternalCommandId.current = externalCommand.id
+    runExternalCommand(externalCommand.question)
+  }, [externalCommand])
 
   function interact(command: string): string {
     if (pendingConfirmation) {
@@ -225,7 +305,7 @@ export function VoiceAssistant({ onCommand, language, onLanguageChange, speakRes
       let receivedFinalResult = false
       let recognitionFailed = false
       cancelledByUserRef.current = false
-      recognition.lang = language
+      recognition.lang = resolveSpeechLocale(language)
       recognition.interimResults = true
       recognition.maxAlternatives = 1
       recognition.onstart = () => setStatus('listening')
@@ -273,6 +353,25 @@ export function VoiceAssistant({ onCommand, language, onLanguageChange, speakRes
     setText('')
   }
 
+  function changeLanguage(nextLanguage: string) {
+    cancelledByUserRef.current = true
+    recognitionRef.current?.stop()
+    recognitionRef.current = null
+    pendingSpeechRef.current = null
+    if (voiceLoadTimeoutRef.current) clearTimeout(voiceLoadTimeoutRef.current)
+    if (speechOutputSupported) {
+      if (speechUtteranceRef.current) {
+        speechUtteranceRef.current.onend = null
+        speechUtteranceRef.current.onerror = null
+        speechUtteranceRef.current = null
+      }
+      window.speechSynthesis.cancel()
+    }
+    setStatus('idle')
+    setError('')
+    onLanguageChange(resolveSpeechLocale(nextLanguage))
+  }
+
   const statusText: Record<AssistantStatus, string> = {
     idle: 'READY WHEN YOU ARE', listening: 'LISTENING', transcribing: 'TRANSCRIBING', processing: 'PROCESSING', responding: 'RESPONDING', error: 'NEEDS A HAND', confirmation: 'AWAITING CONFIRMATION',
   }
@@ -281,12 +380,12 @@ export function VoiceAssistant({ onCommand, language, onLanguageChange, speakRes
     <div className="assistant-glow pointer-events-none absolute -right-20 -top-24 size-64 rounded-full" />
     <div className="relative flex flex-wrap items-center justify-between gap-2">
       <div><div className="flex items-center gap-2"><span className="relative flex size-2"><span className="absolute inline-flex size-full animate-ping rounded-full bg-cyan-300 opacity-40" /><span className="relative inline-flex size-2 rounded-full bg-cyan-300" /></span><p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-cyan-200">CURRENTLY assistant</p></div><p className="mt-1.5 text-xs text-slate-500">Your energy, in your words.</p></div>
-      <div className="flex items-center gap-1.5"><label className="sr-only" htmlFor="assistant-language">Assistant language</label><select id="assistant-language" aria-label="Assistant language" value={language} onChange={(event) => onLanguageChange(event.target.value)} className="max-w-28 rounded-lg border border-white/[0.08] bg-[#080e18] px-2 py-1.5 text-[10px] text-slate-300"><option value="en-IN">English</option><option value="hi-IN">हिन्दी</option><option value="kn-IN">ಕನ್ನಡ</option></select><button type="button" disabled={!speechOutputSupported} aria-label={!speechOutputSupported ? 'Spoken replies unavailable in this browser' : speakResponses ? 'Turn spoken replies off' : 'Turn spoken replies on'} onClick={onToggleSpeak} title={!speechOutputSupported ? 'Text-to-speech is unavailable in this browser' : `Spoken replies ${speakResponses ? 'on' : 'off'}`} className={`rounded-lg p-2 transition hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-40 ${speakResponses ? 'text-cyan-200' : 'text-slate-600'}`}><Icon name="volume" size={16} /></button></div>
+      <div className="flex items-center gap-1.5"><label className="sr-only" htmlFor="assistant-language">Assistant language</label><select id="assistant-language" aria-label="Assistant language" value={language} onChange={(event) => changeLanguage(event.target.value)} className="max-w-28 rounded-lg border border-white/[0.08] bg-[#080e18] px-2 py-1.5 text-[10px] text-slate-300"><option value="en-IN">English</option><option value="hi-IN">हिन्दी</option><option value="kn-IN">ಕನ್ನಡ</option></select><button type="button" disabled={!speechOutputSupported} aria-label={!speechOutputSupported ? 'Spoken replies unavailable in this browser' : speakResponses ? 'Turn spoken replies off' : 'Turn spoken replies on'} onClick={onToggleSpeak} title={!speechOutputSupported ? 'Text-to-speech is unavailable in this browser' : `Spoken replies ${speakResponses ? 'on' : 'off'}`} className={`rounded-lg p-2 transition hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-40 ${speakResponses ? 'text-cyan-200' : 'text-slate-600'}`}><Icon name="volume" size={16} /></button></div>
     </div>
 
     <div className="relative mt-5 rounded-2xl border border-white/[0.06] bg-[#080e18]/70 px-4 py-3">
       <div className="flex items-center gap-2"><span className={`status-dot status-${status}`} /><span className={`text-[9px] font-semibold tracking-[0.15em] ${status === 'listening' || status === 'transcribing' ? 'text-cyan-200' : status === 'error' ? 'text-rose-300' : status === 'confirmation' ? 'text-violet-200' : 'text-slate-500'}`}>{statusText[status]}</span>{status === 'processing' && <span className="loading-dots ml-auto"><i /><i /><i /></span>}</div>
-      {recognized || interim ? <div className="mt-3 border-t border-white/[0.06] pt-2.5"><p className="text-[9px] font-medium uppercase tracking-wider text-slate-600">{requestSource === 'voice' ? 'Heard' : 'Your request'}</p><p aria-live="polite" className="mt-1 text-xs leading-5 text-slate-300">“{recognized || interim}”{interim && <span className="ml-1 text-slate-600">…</span>}</p></div> : <p className="mt-2 text-[11px] leading-5 text-slate-500">Tap the mic and ask naturally. I’ll keep the numbers clear.</p>}
+      {recognized || interim ? <div className="mt-3 border-t border-white/[0.06] pt-2.5"><p className="text-[9px] font-medium uppercase tracking-wider text-slate-600">{requestSource === 'voice' ? 'Heard' : requestSource === 'coach' ? 'Energy Coach question' : 'Your request'}</p><p aria-live="polite" className="mt-1 text-xs leading-5 text-slate-300">“{recognized || interim}”{interim && <span className="ml-1 text-slate-600">…</span>}</p></div> : <p className="mt-2 text-[11px] leading-5 text-slate-500">Tap the mic and ask naturally. I’ll keep the numbers clear.</p>}
     </div>
 
     <div className="mic-stage relative mt-5 flex min-h-[218px] flex-col items-center justify-center overflow-hidden rounded-[22px] border border-cyan-300/[0.08]">
@@ -308,7 +407,7 @@ export function VoiceAssistant({ onCommand, language, onLanguageChange, speakRes
     </form>
     <section className="mt-4 rounded-xl border border-cyan-300/[0.08] bg-[#080e18]/60 p-3.5" aria-label="AC usage planner">
       <div className="flex items-center justify-between gap-2"><div><h3 className="text-[11px] font-semibold text-slate-200">AC cost planner</h3><p className="mt-1 text-[9px] text-slate-500">Estimate extra usage this month</p></div><span className="rounded-md bg-cyan-300/[0.08] px-2 py-1 text-[9px] text-cyan-200">ESTIMATE</span></div>
-      {plan ? <><label className="mt-3 flex items-center justify-between gap-3 text-[10px] text-slate-400">Extra AC hours this month<input aria-label="Planned extra AC hours this month" type="number" min="0" max="300" step="1" value={plannedHours} onChange={(event) => setPlannedHours(Math.min(300, Math.max(0, Number(event.target.value) || 0)))} className="form-control w-20 py-1.5 text-right text-xs" /></label><div className="mt-3 grid grid-cols-2 gap-2"><div className="rounded-lg bg-white/[0.025] p-2.5"><p className="text-[9px] text-slate-500">Extra energy</p><p className="mt-1 text-xs font-semibold text-slate-200">{formatNumber(plan.extraKwh)} kWh</p></div><div className="rounded-lg bg-white/[0.025] p-2.5"><p className="text-[9px] text-slate-500">Additional cost</p><p className="mt-1 text-xs font-semibold text-cyan-100">{formatRupees(plan.extraCost)}</p></div></div><p className="mt-2 text-[9px] leading-4 text-slate-500">Estimated monthly bill with plan: {formatRupees(plan.estimatedBill)} · {plan.budgetRemaining >= 0 ? `${formatRupees(plan.budgetRemaining)} budget remaining` : `${formatRupees(-plan.budgetRemaining)} over budget`}. Uses {plan.watts} W and ₹{TARIFF_PER_KWH}/kWh; not a meter reading.</p></> : <p className="mt-3 text-[10px] leading-4 text-slate-500">Add an AC in Appliances to estimate its planned usage and cost.</p>}
+      {plan ? <><label className="mt-3 flex items-center justify-between gap-3 text-[10px] text-slate-400">Extra AC hours this month<input aria-label="Planned extra AC hours this month" type="number" min="0" max="300" step="1" value={plannedHours} onChange={(event) => onPlannedHoursChange(Math.min(300, Math.max(0, Number(event.target.value) || 0)))} className="form-control w-20 py-1.5 text-right text-xs" /></label><div className="mt-3 grid grid-cols-2 gap-2"><div className="rounded-lg bg-white/[0.025] p-2.5"><p className="text-[9px] text-slate-500">Extra energy</p><p className="mt-1 text-xs font-semibold text-slate-200">{formatNumber(plan.extraKwh)} kWh</p></div><div className="rounded-lg bg-white/[0.025] p-2.5"><p className="text-[9px] text-slate-500">Additional cost</p><p className="mt-1 text-xs font-semibold text-cyan-100">{formatRupees(plan.extraCost)}</p></div></div><p className="mt-2 text-[9px] leading-4 text-slate-500">Estimated monthly bill with plan: {formatRupees(plan.estimatedBill)} · {plan.budgetRemaining >= 0 ? `${formatRupees(plan.budgetRemaining)} budget remaining` : `${formatRupees(-plan.budgetRemaining)} over budget`}. Uses {plan.watts} W and ₹{TARIFF_PER_KWH}/kWh; not a meter reading.</p></> : <p className="mt-3 text-[10px] leading-4 text-slate-500">Add an AC in Appliances to estimate its planned usage and cost.</p>}
     </section>
     {!supported && <p className="mt-2 text-[9px] leading-4 text-amber-200/70">Voice input may not be available in this browser. Text commands still work.</p>}
     {!speechOutputSupported && <p className="mt-2 text-[9px] leading-4 text-amber-200/70">Spoken replies are not supported in this browser; responses remain visible as text.</p>}

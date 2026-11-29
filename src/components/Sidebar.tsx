@@ -6,6 +6,7 @@ const items: { id: PageKey; label: string; icon: IconName }[] = [
   { id: 'appliances', label: 'Appliances', icon: 'plug' },
   { id: 'usage', label: 'Usage', icon: 'chart' },
   { id: 'budget', label: 'Budget', icon: 'wallet' },
+  { id: 'energy-coach', label: 'Energy Coach', icon: 'spark' },
   { id: 'settings', label: 'Settings', icon: 'settings' },
 ]
 

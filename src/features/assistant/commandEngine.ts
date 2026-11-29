@@ -1,4 +1,5 @@
 import { APPLIANCE_PRESETS, applianceKwh, formatNumber, formatRupees, householdKwh, makeActivity, TARIFF_PER_KWH, type Appliance, type ApplianceKind, type HouseholdState } from '../household/model.ts'
+import { resolveSpeechLocale } from './speechLanguage.ts'
 
 export type CommandAction =
   | { type: 'set-budget'; amount: number }
@@ -71,14 +72,15 @@ function applianceKindFromPhrase(phrase: string): ApplianceKind | null {
   return null
 }
 
-export function processCommand(command: string, household: HouseholdState, context: CommandContext = {}): CommandResult {
+export function processCommand(command: string, household: HouseholdState, context: CommandContext = {}, responseLocale = 'en-IN'): CommandResult {
   const normalized = command.toLowerCase()
     .replace(/[०-९]/g, (digit) => String('०१२३४५६७८९'.indexOf(digit)))
     .replace(/[೦-೯]/g, (digit) => String('೦೧೨೩೪೫೬೭೮೯'.indexOf(digit)))
     .replace(/(?<=\d),(?=\d)/g, '')
     .replace(/[?!.,]/g, ' ').replace(/\s+/g, ' ').trim()
-  const hindi = /[\u0900-\u097f]/.test(command)
-  const kannada = /[\u0c80-\u0cff]/.test(command)
+  const locale = resolveSpeechLocale(responseLocale)
+  const hindi = locale === 'hi-IN' || /[\u0900-\u097f]/.test(command)
+  const kannada = locale === 'kn-IN' || /[\u0c80-\u0cff]/.test(command)
   const totalKwh = householdKwh(household.appliances)
   const bill = totalKwh * TARIFF_PER_KWH
   const budgetLeft = household.budget - bill
@@ -260,7 +262,7 @@ export function processCommand(command: string, household: HouseholdState, conte
     const addedKwh = appliance.watts * hours / 1000
     return {
       action: { type: 'log-usage', applianceId: appliance.id, applianceName: appliance.name, hours, addedKwh },
-      response: `Logged ${formatNumber(hours)} hours on ${appliance.name}. That's ${formatNumber(addedKwh)} extra kilowatt-hours, about ${formatRupees(addedKwh * TARIFF_PER_KWH)} at the sample tariff. Your estimate is updated.`,
+      response: hindi ? `${appliance.name} के ${formatNumber(hours)} घंटे दर्ज किए। इससे ${formatNumber(addedKwh)} kWh और लगभग ${formatRupees(addedKwh * TARIFF_PER_KWH)} जुड़ेंगे। अनुमान अपडेट हो गया है।` : kannada ? `${appliance.name} ${formatNumber(hours)} ಗಂಟೆಗಳ ಬಳಕೆಯನ್ನು ದಾಖಲಿಸಿದೆ. ಅಂದಾಜು ${formatNumber(addedKwh)} kWh ಮತ್ತು ${formatRupees(addedKwh * TARIFF_PER_KWH)} ಹೆಚ್ಚಾಗಿದೆ.` : `Logged ${formatNumber(hours)} hours on ${appliance.name}. That's ${formatNumber(addedKwh)} extra kilowatt-hours, about ${formatRupees(addedKwh * TARIFF_PER_KWH)} at the sample tariff. Your estimate is updated.`,
       context: { topic: 'appliance', applianceId: appliance.id },
     }
   }

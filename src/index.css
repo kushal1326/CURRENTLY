@@ -49,9 +49,9 @@ button { cursor: pointer; }
 .usage-gradient { background: linear-gradient(90deg, #49d3e5, #5f8cff 75%, #a47af4); }
 .insight-card { background: linear-gradient(120deg, rgba(64, 50, 110, .19), rgba(20, 27, 44, .92) 55%); }
 .activity-line { background: rgba(111, 134, 166, .08); }
-.assistant-panel { min-height: 650px; border-color: rgba(96, 197, 225, .115); background: linear-gradient(155deg, rgba(16, 26, 41, .97), rgba(11, 18, 30, .985) 64%); box-shadow: 0 18px 55px rgba(0,0,0,.14), inset 0 1px rgba(255,255,255,.025); }
+.assistant-panel { min-height: 0; overflow-x: hidden; border-color: rgba(96, 197, 225, .115); background: linear-gradient(155deg, rgba(16, 26, 41, .97), rgba(11, 18, 30, .985) 64%); box-shadow: 0 18px 55px rgba(0,0,0,.14), inset 0 1px rgba(255,255,255,.025); }
 .assistant-glow { background: rgba(52, 185, 220, .11); filter: blur(72px); }
-.assistant-panel > * { z-index: 1; }
+.assistant-panel > * { z-index: 1; flex-shrink: 0; }
 .mic-stage { background: radial-gradient(circle at 50% 48%, rgba(35, 102, 143, .2), rgba(11, 23, 39, .54) 48%, rgba(9, 17, 29, .9) 75%); }
 .mic-stage::before { position: absolute; width: 165px; height: 165px; content: ""; border-radius: 999px; background: radial-gradient(circle, rgba(40, 207, 235, .09), transparent 70%); }
 .mic-orbit { position: absolute; border: 1px solid rgba(91, 206, 232, .085); border-radius: 999px; transition: all .5s ease; }
